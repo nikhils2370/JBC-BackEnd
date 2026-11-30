@@ -1,22 +1,96 @@
 const express = require("express");
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
+const Counter = require("../models/Counter");
 const { protect } = require("../middleware/auth");
 
 const router = express.Router();
 
-// Generate JWT token
+// Generate JWT Token
 const generateToken = (id) => {
   return jwt.sign(
     { id },
-    process.env.JWT_SECRET || "jbc_super_secure_jwt_secret_token_key_2026_education",
-    { expiresIn: "30d" }
+    process.env.JWT_SECRET ||
+      "jbc_super_secure_jwt_secret_token_key_2026_education",
+    { expiresIn: "30d" },
   );
 };
 
-// @route   POST /api/auth/register
-// @desc    Register a new student
-// @access  Public
+// ==========================================
+// GENERATE UNIQUE STUDENT ID
+// Format: JBC-2026-001
+// ==========================================
+
+const generateStudentId = async () => {
+  const year = new Date().getFullYear();
+  const counterId = `student-${year}`;
+
+  // Find highest existing student ID
+  const pattern = new RegExp(`^JBC-${year}-(\\d+)$`);
+
+  const students = await User.find({
+    role: "student",
+    studentId: pattern,
+  })
+    .select("studentId")
+    .lean();
+
+  const maxExisting = students.reduce((max, student) => {
+    const match = student.studentId.match(pattern);
+    const number = match ? Number(match[1]) : 0;
+
+    return Math.max(max, number);
+  }, 0);
+
+  // Synchronize counter with highest existing ID.
+  // $max never decreases an existing counter.
+  try {
+    await Counter.updateOne(
+      { _id: counterId },
+      {
+        $max: {
+          seq: maxExisting,
+        },
+      },
+      {
+        upsert: true,
+      },
+    );
+  } catch (error) {
+    // Another request may create the counter simultaneously.
+    if (error.code !== 11000) {
+      throw error;
+    }
+  }
+
+  // Atomic increment: each request receives a unique number.
+  const counter = await Counter.findOneAndUpdate(
+    { _id: counterId },
+    {
+      $inc: {
+        seq: 1,
+      },
+    },
+    {
+      new: true,
+      upsert: true,
+      setDefaultsOnInsert: true,
+    },
+  );
+
+  if (!counter) {
+    throw new Error("Student ID generation failed");
+  }
+
+  const serialNumber = String(counter.seq).padStart(3, "0");
+
+  return `JBC-${year}-${serialNumber}`;
+};
+
+// ==========================================
+// STUDENT REGISTRATION
+// ==========================================
+
 router.post("/register", async (req, res) => {
   try {
     const { name, email, password, phone } = req.body;
@@ -28,7 +102,13 @@ router.post("/register", async (req, res) => {
       });
     }
 
-    const existingUser = await User.findOne({ email: email.toLowerCase() });
+    const normalizedEmail = email.trim().toLowerCase();
+
+    // Check existing email
+    const existingUser = await User.findOne({
+      email: normalizedEmail,
+    });
+
     if (existingUser) {
       return res.status(400).json({
         success: false,
@@ -36,24 +116,25 @@ router.post("/register", async (req, res) => {
       });
     }
 
-    // Generate unique student ID (e.g. JBC-8492)
-    const count = await User.countDocuments({ role: "student" });
-    const studentId = `JBC-${new Date().getFullYear()}-${String(count + 1).padStart(3, "0")}`;
+    // Generate permanent unique student ID
+    const studentId = await generateStudentId();
 
+    // Create student
     const user = await User.create({
-      name,
-      email: email.toLowerCase(),
+      name: name.trim(),
+      email: normalizedEmail,
       studentId,
       password,
       phone: phone || "",
       role: "student",
-      quizAccessApproved: false, // Explicitly false until admin approves
+      quizAccessApproved: false,
       quizAccessStatus: "pending",
     });
 
+    // Generate token
     const token = generateToken(user._id);
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message:
         "Registration successful! Your quiz access request has been submitted to Admin for approval.",
@@ -70,19 +151,35 @@ router.post("/register", async (req, res) => {
     });
   } catch (error) {
     console.error("Register Error:", error);
-    res.status(500).json({
+
+    // Handle MongoDB duplicate key error
+    if (error.code === 11000) {
+      const duplicateField = Object.keys(error.keyPattern || {})[0];
+
+      return res.status(409).json({
+        success: false,
+        message:
+          duplicateField === "email"
+            ? "This email is already registered."
+            : "Duplicate Student ID detected. Please try registering again.",
+      });
+    }
+
+    return res.status(500).json({
       success: false,
       message: error.message || "Registration failed",
     });
   }
 });
 
-// @route   POST /api/auth/login
-// @desc    Authenticate user (email or studentId) & get token
-// @access  Public
+// ==========================================
+// STUDENT LOGIN
+// ==========================================
+
 router.post("/login", async (req, res) => {
   try {
     const { loginIdentifier, email, password } = req.body;
+
     const identifier = (loginIdentifier || email || "").trim();
 
     if (!identifier || !password) {
@@ -92,23 +189,23 @@ router.post("/login", async (req, res) => {
       });
     }
 
-    // Find by either email or studentId (case-insensitive)
     const user = await User.findOne({
       $or: [
         { email: identifier.toLowerCase() },
         { studentId: identifier.toUpperCase() },
-        { studentId: identifier },
       ],
     });
 
     if (!user) {
       return res.status(401).json({
         success: false,
-        message: "Invalid credentials. User not found with given Email/Student ID.",
+        message:
+          "Invalid credentials. User not found with given Email/Student ID.",
       });
     }
 
     const isMatch = await user.matchPassword(password);
+
     if (!isMatch) {
       return res.status(401).json({
         success: false,
@@ -118,7 +215,7 @@ router.post("/login", async (req, res) => {
 
     const token = generateToken(user._id);
 
-    res.json({
+    return res.json({
       success: true,
       message: "Login successful!",
       token,
@@ -136,25 +233,31 @@ router.post("/login", async (req, res) => {
     });
   } catch (error) {
     console.error("Login Error:", error);
-    res.status(500).json({
+
+    return res.status(500).json({
       success: false,
       message: error.message || "Login failed",
     });
   }
 });
 
-// @route   GET /api/auth/me
-// @desc    Get currently logged in user info & quiz status
-// @access  Private
+// ==========================================
+// GET LOGGED-IN USER
+// ==========================================
+
 router.get("/me", protect, async (req, res) => {
   try {
     const user = await User.findById(req.user._id).select("-password");
-    res.json({
+
+    return res.json({
       success: true,
       user,
     });
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
   }
 });
 
