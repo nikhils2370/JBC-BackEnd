@@ -131,6 +131,26 @@ router.post("/register", async (req, res) => {
       quizAccessStatus: "pending",
     });
 
+    
+// Send real-time notification to authenticated Admins
+const io = req.app.get("io");
+
+if (io) {
+  io.to("admins").emit("newStudent", {
+    message: "A new student has registered",
+    student: {
+      _id: user._id,
+      name: user.name,
+      email: user.email,
+      studentId: user.studentId,
+      phone: user.phone,
+      quizAccessStatus: user.quizAccessStatus,
+    },
+    createdAt: user.createdAt,
+  });
+}
+
+
     // Generate token
     const token = generateToken(user._id);
 

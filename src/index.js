@@ -1,7 +1,11 @@
 require("dotenv").config();
 
 const express = require("express");
+const http = require("http");
 const cors = require("cors");
+const { Server } = require("socket.io");
+const jwt = require("jsonwebtoken");
+const User = require("./models/User");
 
 const connectDB = require("./config/db");
 
@@ -25,38 +29,117 @@ const allowedOrigins = [
   "http://localhost:3000",
 ].filter(Boolean);
 
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      // Allow requests without Origin and configured frontend origins
-      if (!origin || allowedOrigins.includes(origin)) {
-        return callback(null, true);
-      }
+const corsOptions = {
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
 
-      console.error("Blocked CORS origin:", origin);
-      return callback(new Error("Origin not allowed by CORS"));
-    },
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-  })
-);
+    console.error("Blocked CORS origin:", origin);
+    return callback(new Error("Origin not allowed by CORS"));
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+};
+
+// Express CORS
+app.use(cors(corsOptions));
 
 // Body parsers
 app.use(express.json({ limit: "15mb" }));
 app.use(express.urlencoded({ extended: true, limit: "15mb" }));
 
-// Health check
+// ==========================================
+// SOCKET.IO SETUP
+// ==========================================
+
+// Create HTTP server
+const server = http.createServer(app);
+
+// Initialize Socket.IO
+const io = new Server(server, {
+  cors: {
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+
+      console.error("Blocked Socket.IO origin:", origin);
+      return callback(new Error("Origin not allowed"));
+    },
+    credentials: true,
+    methods: ["GET", "POST"],
+  },
+});
+
+// Make Socket.IO available in all API routes
+
+app.set("io", io);
+
+// Socket.IO JWT Authentication
+io.use(async (socket, next) => {
+  try {
+    const token = socket.handshake.auth?.token;
+
+    if (!token) {
+      return next(new Error("Authentication required"));
+    }
+
+    const decoded = jwt.verify(
+      token,
+      process.env.JWT_SECRET ||
+      "jbc_super_secure_jwt_secret_token_key_2026_education"
+    );
+
+    const user = await User.findById(decoded.id).select("-password");
+
+    if (!user) {
+      return next(new Error("User not found"));
+    }
+
+    if (user.role !== "admin") {
+      return next(new Error("Admin access required"));
+    }
+
+    socket.user = user;
+    next();
+  } catch (error) {
+    console.error("Socket authentication error:", error.message);
+    next(new Error("Invalid or expired token"));
+  }
+});
+
+// Authenticated Admin Connection
+io.on("connection", (socket) => {
+  console.log("Admin Socket Connected:", socket.id);
+
+  socket.join("admins");
+
+  socket.on("disconnect", (reason) => {
+    console.log("Admin Socket Disconnected:", socket.id, reason);
+  });
+});
+
+
+// ==========================================
+// HEALTH CHECK
+// ==========================================
+
 app.get("/api/health", (req, res) => {
   res.status(200).json({
     success: true,
     status: "ok",
     service: "JBC Education Full-Stack API",
+    socketIO: "enabled",
     time: new Date().toISOString(),
   });
 });
 
-// API routes
+// ==========================================
+// API ROUTES
+// ==========================================
+
 app.use("/api/auth", authRoutes);
 app.use("/api/hero", heroRoutes);
 app.use("/api/courses", courseRoutes);
@@ -72,7 +155,10 @@ app.use("/api", (req, res) => {
   });
 });
 
-// Error handler
+// ==========================================
+// ERROR HANDLER
+// ==========================================
+
 app.use((err, req, res, next) => {
   if (res.headersSent) {
     return next(err);
@@ -98,18 +184,20 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Start server
+// ==========================================
+// START SERVER
+// ==========================================
+
 async function startServer() {
   try {
     await connectDB();
 
-    // Render provides PORT as a port number.
-    // 0.0.0.0 is the host, not the port.
     const PORT = Number(process.env.PORT) || 5000;
     const HOST = "0.0.0.0";
 
-    const server = app.listen(PORT, HOST, () => {
+    server.listen(PORT, HOST, () => {
       console.log(`JBC Backend running on ${HOST}:${PORT}`);
+      console.log("Socket.IO server enabled");
       console.log("Health check: /api/health");
       console.log(`Environment: ${process.env.NODE_ENV || "development"}`);
     });

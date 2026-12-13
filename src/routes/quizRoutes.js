@@ -175,6 +175,36 @@ router.post("/:id/submit", protect, requireQuizApproval, async (req, res) => {
       timeSpentSeconds: timeSpentSeconds || 0,
     });
 
+
+
+    // Send real-time quiz result to authenticated Admins
+    const io = req.app.get("io");
+
+    if (io) {
+      io.to("admins").emit("newResult", {
+        message: "A student has submitted a quiz",
+        result: {
+          _id: result._id,
+          student: {
+            _id: req.user._id,
+            name: req.user.name,
+            email: req.user.email,
+            studentId: req.user.studentId || "",
+          },
+          quiz: {
+            _id: quiz._id,
+            title: quiz.title,
+            chapterName: quiz.chapterName,
+          },
+          score: result.score,
+          totalQuestions: result.totalQuestions,
+          percentage: result.percentage,
+          passed: result.passed,
+          createdAt: result.createdAt,
+        },
+      });
+    }
+
     res.status(201).json({
       success: true,
       message: "Quiz submitted successfully!",
